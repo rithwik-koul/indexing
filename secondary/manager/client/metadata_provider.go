@@ -224,7 +224,8 @@ var REQUEST_CHANNEL_COUNT = 1000
 
 var VALID_PARAM_NAMES = []string{"nodes", "defer_build", "retain_deleted_xattr",
 	"num_partition", "num_replica", "docKeySize", "secKeySize", "arrSize", "numDoc", "residentRatio",
-	"dimension", "similarity", "description", "scan_nprobes", "train_list", "persist_full_vector"}
+	"dimension", "similarity", "description", "scan_nprobes", "train_list", "persist_full_vector",
+	"cell_filter", "cell_filter_fields"}
 
 var ErrWaitScheduleTimeout = fmt.Errorf("Timeout in checking for schedule create token.")
 
@@ -2540,6 +2541,16 @@ func (o *MetadataProvider) PrepareIndexDefn(
 		return nil, err, false
 	}
 
+	cellFilter, err := o.getCellFilterParam(plan, isBhive)
+	if err != nil {
+		return nil, err, false
+	}
+
+	cellFilterFields, err := o.getCellFilterFieldsParam(plan, isBhive, cellFilter)
+	if err != nil {
+		return nil, err, false
+	}
+
 	// Distinct arrays expressions with VECTOR attributes are not supported
 	if isArrayIndex && isArrayDistinct && hasVectorAttr != nil {
 		if isArrayFlattened == false && hasVectorAttr[arrayExprPos] {
@@ -2687,6 +2698,8 @@ func (o *MetadataProvider) PrepareIndexDefn(
 			Nprobes:           nprobes,
 			TrainList:         trainlist,
 			PersistFullVector: persistFullVector, // set to true only for BHIVE
+			CellFilter:        cellFilter,
+			CellFilterFields:  cellFilterFields,
 		}
 	}
 
@@ -3247,6 +3260,64 @@ func (o *MetadataProvider) getPersistFullVectorParam(plan map[string]interface{}
 	}
 
 	return persistFullVector, nil
+}
+
+func (o *MetadataProvider) getCellFilterParam(plan map[string]interface{}, isBhive bool) (string, error) {
+
+	if !isBhive {
+		return "", nil
+	}
+
+	cellFilter, ok := plan["cell_filter"].(string)
+	if !ok {
+		if _, exists := plan["cell_filter"]; exists {
+			return "", errors.New("Fails to create index. Parameter cell_filter must be a string value of (\"bloom\" or \"hashmap\").")
+		}
+		// DEFAULT: If cell_filter is not specified, check if cell_filter_fields is present
+		if cellFilterFields, fieldsExist := plan["cell_filter_fields"]; fieldsExist && cellFilterFields != nil {
+			return "bloom", nil // ✅ Default to bloom if fields are specified
+		}
+		return "", nil // not specified, default to no cell filter
+	}
+
+	cellFilter = strings.ToLower(strings.TrimSpace(cellFilter))
+	if cellFilter != "" && cellFilter != "bloom" && cellFilter != "hashmap" {
+		return "", fmt.Errorf("Fails to create index. Invalid cell_filter value %q. Valid values are \"bloom\" or \"hashmap\".", cellFilter)
+	}
+
+	return cellFilter, nil
+}
+
+func (o *MetadataProvider) getCellFilterFieldsParam(plan map[string]interface{}, isBhive bool, cellFilter string) ([]string, error) {
+
+	if !isBhive || cellFilter == "" {
+		return nil, nil
+	}
+
+	raw, exists := plan["cell_filter_fields"]
+	if !exists {
+		return nil, nil // not specified, default to all INCLUDE fields
+	}
+
+	arr, ok := raw.([]interface{})
+	if !ok {
+		return nil, errors.New("Fails to create index. Parameter cell_filter_fields must be an array of field names (e.g., [\"region\", \"category\"]).")
+	}
+
+	fields := make([]string, 0, len(arr))
+	for _, v := range arr {
+		s, ok := v.(string)
+		if !ok {
+			return nil, errors.New("Fails to create index. Each entry in cell_filter_fields must be a string.")
+		}
+		fields = append(fields, s)
+	}
+
+	if len(fields) == 0 {
+		return nil, errors.New("Fails to create index. cell_filter_fields must contain at least one field name.")
+	}
+
+	return fields, nil
 }
 
 func (o *MetadataProvider) validatePartitionKeys(partitionScheme c.PartitionScheme, partitionKeys []string, secKeys []string, isPrimary bool) error {
