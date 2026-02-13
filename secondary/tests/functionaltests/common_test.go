@@ -77,6 +77,21 @@ var reqscanscount = map[string]interface{}{
 
 func TestMain(m *testing.M) {
 	log.Printf("In TestMain()")
+	
+	// CRITICAL: Validate CBAUTH_REVRPC_URL is set
+	// The metakv package reads this at init time, so it must be set before running tests
+	if os.Getenv("CBAUTH_REVRPC_URL") == "" {
+		log.Printf("WARNING: CBAUTH_REVRPC_URL is not set!")
+		log.Printf("This will cause metakv connection errors: 'missing port in address'")
+		log.Printf("")
+		log.Printf("To fix, export CBAUTH_REVRPC_URL before running tests:")
+		log.Printf("  export CBAUTH_REVRPC_URL='http://Administrator:asdasd@127.0.0.1:9000/_cbauth'")
+		log.Printf("")
+		log.Printf("Or use the test runner script:")
+		log.Printf("  ./run_tests.sh -run TestName")
+		log.Printf("")
+	}
+	
 	logging.SetLogLevel(logging.Error)
 
 	debug.SetMemoryLimit(5 * 1024 * 1024 * 1024)

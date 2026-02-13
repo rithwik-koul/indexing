@@ -284,6 +284,21 @@ func TestLookupJsonObject(t *testing.T) {
 		"streetname":   "Hill Street"}
 	docScanResults := datautility.ExpectedLookupResponse_json(docs, "address.streetaddress", value)
 	scanResults, err := secondaryindex.Lookup(indexName, bucketName, indexScanAddress, []interface{}{value}, false, defaultlimit, c.SessionConsistency, nil)
+
+	if err != nil {
+		log.Printf("Lookup returned error: %v", err)
+	}
+	if scanResults == nil {
+		log.Printf("scanResults is nil after Lookup!")
+		t.Fatal("scanResults is nil after Lookup")
+	}
+	if docScanResults == nil {
+		log.Printf("docScanResults is nil after ExpectedLookupResponse_json!")
+		t.Fatal("docScanResults is nil after ExpectedLookupResponse_json")
+	}
+	log.Printf("scanResults: %+v", scanResults)
+	log.Printf("docScanResults: %+v", docScanResults)
+
 	tc.PrintScanResults(docScanResults, "docScanResults")
 	tc.PrintScanResultsActual(scanResults, "scanResults")
 	FailTestIfError(err, "Error in scan", t)
