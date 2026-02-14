@@ -1137,6 +1137,18 @@ type VectorMetadata struct {
 	TrainList         int              `json:"trainlist,omitempty"`
 	PersistFullVector bool             `json:"persistFullVector,omitempty"`
 
+	// CellFilter specifies the cell-level filter type for INCLUDE columns.
+	// Valid values: "" (none/default), "bloom", "hashmap".
+	// When empty, INCLUDE columns use normal node-level post-filtering.
+	CellFilter string `json:"cellFilter,omitempty"`
+
+	// CellFilterFields specifies which INCLUDE fields to track for cell-level filtering.
+	// If empty and CellFilter is set, all INCLUDE fields are used (backward compatible).
+	// If set, only the specified subset of INCLUDE fields get cell filters.
+	// This avoids wasting memory/CPU on continuous or high-cardinality fields
+	// that won't benefit from equality-based cell filtering.
+	CellFilterFields []string `json:"cellFilterFields,omitempty"`
+
 	Quantizer *VectorQuantizer `json:"quantizer,omitempty"`
 }
 
@@ -1153,6 +1165,8 @@ func (v *VectorMetadata) Clone() *VectorMetadata {
 		Nprobes:           v.Nprobes,
 		TrainList:         v.TrainList,
 		PersistFullVector: v.PersistFullVector,
+		CellFilter:        v.CellFilter,
+		CellFilterFields:  append([]string(nil), v.CellFilterFields...),
 		Quantizer:         v.Quantizer.Clone(),
 	}
 
@@ -1176,6 +1190,19 @@ func (v *VectorMetadata) IsEquivalent(u *VectorMetadata) bool {
 		return false
 	}
 
+	if v.CellFilter != u.CellFilter {
+		return false
+	}
+
+	if len(v.CellFilterFields) != len(u.CellFilterFields) {
+		return false
+	}
+	for i := range v.CellFilterFields {
+		if v.CellFilterFields[i] != u.CellFilterFields[i] {
+			return false
+		}
+	}
+
 	return v.Quantizer.IsEquivalent(u.Quantizer)
 }
 
@@ -1184,8 +1211,8 @@ func (v *VectorMetadata) String() string {
 		return ""
 	}
 
-	return fmt.Sprintf("CompositeVector: %v, BHIVE: %v, Dimension: %v, Similarity: %v, Quantizer: %v, nprobes: %v",
-		v.IsCompositeIndex, v.IsBhive, v.Dimension, v.Similarity, v.Quantizer.String(), v.Nprobes)
+	return fmt.Sprintf("CompositeVector: %v, BHIVE: %v, Dimension: %v, Similarity: %v, Quantizer: %v, nprobes: %v, cellFilter: %v, cellFilterFields: %v",
+		v.IsCompositeIndex, v.IsBhive, v.Dimension, v.Similarity, v.Quantizer.String(), v.Nprobes, v.CellFilter, v.CellFilterFields)
 }
 
 type SparseVector struct {

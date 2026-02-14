@@ -1,8 +1,13 @@
 package functionaltests
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
+	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/couchbase/indexing/secondary/common"
@@ -118,6 +123,135 @@ func computeRecallWithKNNResults(annResults []interface{}, knnResults []interfac
 	}
 
 	return float32(numAnn) / float32(len(knnMap))
+}
+
+func getBhiveLssStats(indexName string, t *testing.T) map[string]interface{} {
+	targetIndexName := fmt.Sprintf("%s:%s", bucket, indexName)
+
+	indexerAddrs, err := secondaryindex.GetIndexerNodesHttpAddresses(kvaddress)
+	FailTestIfError(err, "Error while fetching indexer HTTP addresses", t)
+
+	client := &http.Client{}
+	for _, indexerAddr := range indexerAddrs {
+		address := "http://" + indexerAddr + "/stats/storage"
+		req, _ := http.NewRequest("GET", address, nil)
+		req.SetBasicAuth(clusterconfig.Username, clusterconfig.Password)
+		req.Header.Add("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+
+		resp, err := client.Do(req)
+		if err != nil || resp == nil {
+			continue
+		}
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+			resp.Body.Close()
+			continue
+		}
+
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			continue
+		}
+
+		var entries []map[string]interface{}
+		if err = json.Unmarshal(body, &entries); err != nil {
+			continue
+		}
+
+		for _, entry := range entries {
+			if idxName, ok := entry["Index"].(string); ok && idxName == targetIndexName {
+				statsObj, ok := entry["Stats"].(map[string]interface{})
+				if !ok {
+					t.Fatalf("invalid storage stats for %v: missing Stats object", targetIndexName)
+				}
+
+				mainStore, ok := statsObj["MainStore"].(map[string]interface{})
+				if !ok {
+					t.Fatalf("invalid storage stats for %v: missing MainStore", targetIndexName)
+				}
+
+				lssStats, ok := mainStore["lssStats"].(map[string]interface{})
+				if !ok {
+					t.Fatalf("invalid storage stats for %v: missing lssStats", targetIndexName)
+				}
+
+				return lssStats
+			}
+		}
+	}
+
+	t.Fatalf("lssStats not found for index: %v", targetIndexName)
+	return nil
+}
+
+func getVectorMetaByIndexName(indexName string, t *testing.T) *common.VectorMetadata {
+	indexerAddrs, err := secondaryindex.GetIndexerNodesHttpAddresses(kvaddress)
+	FailTestIfError(err, "Error while fetching indexer HTTP addresses", t)
+
+	client := &http.Client{}
+	for _, indexerAddr := range indexerAddrs {
+		address := "http://" + indexerAddr + "/getLocalIndexMetadata"
+		req, _ := http.NewRequest("GET", address, nil)
+		req.SetBasicAuth(clusterconfig.Username, clusterconfig.Password)
+		req.Header.Add("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+
+		resp, err := client.Do(req)
+		if err != nil || resp == nil {
+			continue
+		}
+
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+			continue
+		}
+
+		var localMeta struct {
+			IndexDefinitions []common.IndexDefn `json:"definitions,omitempty"`
+		}
+		if err = json.Unmarshal(body, &localMeta); err != nil {
+			continue
+		}
+
+		for _, defn := range localMeta.IndexDefinitions {
+			if defn.Name == indexName {
+				return defn.VectorMeta
+			}
+		}
+	}
+
+	t.Fatalf("index definition not found for index: %v", indexName)
+	return nil
+}
+
+func getFloatStat(stats map[string]interface{}, key string, t *testing.T) float64 {
+	val, ok := stats[key]
+	if !ok {
+		t.Fatalf("missing stat %v in stats map", key)
+	}
+
+	floatVal, ok := val.(float64)
+	if !ok {
+		t.Fatalf("stat %v is not float64. value=%v", key, val)
+	}
+
+	return floatVal
+}
+
+func equalStringSets(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	aCopy := append([]string(nil), a...)
+	bCopy := append([]string(nil), b...)
+	sort.Strings(aCopy)
+	sort.Strings(bCopy)
+	return reflect.DeepEqual(aCopy, bCopy)
 }
 
 func TestBhiveVectorIndex(t *testing.T) {
@@ -325,6 +459,107 @@ func TestBhiveIndexWithIncludeColumns(t *testing.T) {
 
 	recall = computeRecallWithKNNResults(annScanResults, knnScanResults, 4, t)
 	log.Printf("TestBhiveIndexWithIncludeColumns:Case-6 recall observed is: %v", recall)
+}
+
+func TestBhiveBloomCellFilterE2E(t *testing.T) {
+	skipIfNotPlasma(t)
+
+	if !vectorsLoaded {
+		vectorSetup(t, bucket, "", "", numDocs)
+	}
+
+	e := secondaryindex.DropAllSecondaryIndexes(indexManagementAddress)
+	FailTestIfError(e, "Error in DropAllSecondaryIndexes", t)
+	secondaryindex.ResetAllIndexerStats(clusterconfig.Username, clusterconfig.Password, kvaddress)
+
+	idxBhiveBloom := "idx_bhive_bloom_e2e"
+	stmt := "CREATE VECTOR INDEX " + idxBhiveBloom +
+		" ON default(sift VECTOR) INCLUDE(`direction`, `gender`) " +
+		" WITH { " +
+		"\"dimension\":128, " +
+		"\"description\":\"IVF,SQ8\", " +
+		"\"similarity\":\"L2_SQUARED\", " +
+		"\"cell_filter\":\"bloom\", " +
+		"\"cell_filter_fields\":[\"direction\",\"gender\"], " +
+		"\"defer_build\":true " +
+		"};"
+
+	err := createWithDeferAndBuild(idxBhiveBloom, bucket, "", "", stmt, defaultIndexActiveTimeout*2)
+	FailTestIfError(err, "Error in creating bloom cell-filter bhive index", t)
+
+	vectorMeta := getVectorMetaByIndexName(idxBhiveBloom, t)
+	if vectorMeta == nil {
+		t.Fatalf("VectorMeta is nil for index %v", idxBhiveBloom)
+	}
+
+	if vectorMeta.CellFilter != "bloom" {
+		t.Fatalf("Expected cell filter bloom for index %v. Found: %v", idxBhiveBloom, vectorMeta.CellFilter)
+	}
+
+	expectedFilterFields := []string{"direction", "gender"}
+	if !equalStringSets(vectorMeta.CellFilterFields, expectedFilterFields) {
+		t.Fatalf("Expected cell_filter_fields %v for index %v. Found: %v", expectedFilterFields, idxBhiveBloom, vectorMeta.CellFilterFields)
+	}
+
+	lssStats := getBhiveLssStats(idxBhiveBloom, t)
+	if getFloatStat(lssStats, "cell_mem_used", t) <= 0 {
+		t.Fatalf("Expected cell_mem_used > 0 for bloom-filter index %v. lssStats=%v", idxBhiveBloom, lssStats)
+	}
+	if getFloatStat(lssStats, "cell_flushdata_size", t) <= 0 {
+		t.Fatalf("Expected cell_flushdata_size > 0 for bloom-filter index %v. lssStats=%v", idxBhiveBloom, lssStats)
+	}
+
+	queryVectorStr := "["
+	for _, val := range indexVector.QueryVector {
+		queryVectorStr += fmt.Sprintf("%v,", val)
+	}
+	queryVectorStr = queryVectorStr[:len(queryVectorStr)-1]
+	queryVectorStr += "]"
+
+	statsBefore := secondaryindex.GetStats(clusterconfig.Username, clusterconfig.Password, kvaddress)
+	bucketIndexPrefix := fmt.Sprintf("%s:%s:", bucket, idxBhiveBloom)
+	numRequestsBefore := getFloatStat(statsBefore, bucketIndexPrefix+"num_requests", t)
+	numRowsReturnedBefore := getFloatStat(statsBefore, bucketIndexPrefix+"num_rows_returned", t)
+
+	limit := int64(10)
+	annScanStmt := fmt.Sprintf("with qvec as (%v) select meta().id, direction, gender, APPROX_VECTOR_DISTANCE(sift, qvec, \"L2_SQUARED\", %v, true) as distance "+
+		"from %v USE INDEX (`%v` USING GSI) where direction = \"east\" and gender = \"female\" ORDER BY distance limit %v",
+		queryVectorStr, indexVector.Probes, bucket, idxBhiveBloom, limit)
+
+	annScanResults, err := execN1QL(bucket, annScanStmt)
+	FailTestIfError(err, "Error during bloom filter e2e vector scan", t)
+
+	if len(annScanResults) == 0 {
+		t.Fatalf("Expected non-empty ANN results for bloom filter query")
+	}
+
+	for _, row := range annScanResults {
+		rowMap, ok := row.(map[string]interface{})
+		if !ok {
+			t.Fatalf("Unexpected row type in ANN results: %T", row)
+		}
+
+		if rowMap["direction"] != "east" || rowMap["gender"] != "female" {
+			t.Fatalf("Filter mismatch in ANN result row: %v", rowMap)
+		}
+	}
+
+	statsAfter := secondaryindex.GetStats(clusterconfig.Username, clusterconfig.Password, kvaddress)
+	numRequestsAfter := getFloatStat(statsAfter, bucketIndexPrefix+"num_requests", t)
+	numRowsReturnedAfter := getFloatStat(statsAfter, bucketIndexPrefix+"num_rows_returned", t)
+
+	if numRequestsAfter <= numRequestsBefore {
+		t.Fatalf("Expected num_requests to increase for %v. before=%v after=%v", idxBhiveBloom, numRequestsBefore, numRequestsAfter)
+	}
+
+	if numRowsReturnedAfter <= numRowsReturnedBefore {
+		t.Fatalf("Expected num_rows_returned to increase for %v. before=%v after=%v", idxBhiveBloom, numRowsReturnedBefore, numRowsReturnedAfter)
+	}
+
+	lssStats = getBhiveLssStats(idxBhiveBloom, t)
+	if getFloatStat(lssStats, "num_scan_centroids", t) <= 0 {
+		t.Fatalf("Expected num_scan_centroids > 0 after ANN scan for %v. lssStats=%v", idxBhiveBloom, lssStats)
+	}
 }
 
 func TestPartitionSetsWithBhiveIndex(t *testing.T) {
