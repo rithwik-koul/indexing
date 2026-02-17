@@ -1055,16 +1055,18 @@ type secondaryIndex struct {
 	indexStatsHolder *mclient.IndexStatsHolder
 
 	// Vector index related metadata
-	isCompositeVector    bool
-	isVectorSparse       bool
-	vectorDistanceType   datastore.IndexDistanceType
-	vectorUserSimilarity string
-	vectorDimension      int
-	nprobes              int
-	vectorDescription    string
-	vectorTrainList      int
-	numCentroids         int
-	numPartition         int
+	isCompositeVector      bool
+	isVectorSparse         bool
+	vectorDistanceType     datastore.IndexDistanceType
+	vectorUserSimilarity   string
+	vectorDimension        int
+	nprobes                int
+	vectorDescription      string
+	vectorTrainList        int
+	vectorCellFilter       string
+	vectorCellFilterFields []string
+	numCentroids           int
+	numPartition           int
 
 	isBhive           bool
 	rerankFactor      int
@@ -1162,6 +1164,8 @@ func newSecondaryIndexFromMetaData(
 		si.vectorDimension = indexDefn.VectorMeta.Dimension
 		si.vectorDescription = indexDefn.VectorMeta.Quantizer.String()
 		si.vectorTrainList = indexDefn.VectorMeta.TrainList
+		si.vectorCellFilter = indexDefn.VectorMeta.CellFilter
+		si.vectorCellFilterFields = append([]string(nil), indexDefn.VectorMeta.CellFilterFields...)
 
 		si.numCentroids = indexDefn.VectorMeta.Quantizer.Nlist
 		if len(imd.Instances) > 0 && imd.Instances[0].NumCentroids != 0 {
@@ -1297,6 +1301,12 @@ func (si *secondaryIndex) With() map[string]interface{} {
 		withClause["description"] = si.vectorDescription
 		if si.vectorTrainList != 0 {
 			withClause["train_list"] = si.vectorTrainList
+		}
+		if si.vectorCellFilter != "" {
+			withClause["cell_filter"] = si.vectorCellFilter
+		}
+		if len(si.vectorCellFilterFields) > 0 {
+			withClause["cell_filter_fields"] = append([]string(nil), si.vectorCellFilterFields...)
 		}
 	}
 
@@ -1619,7 +1629,6 @@ func (si *secondaryIndex2) RangeKey2() datastore.IndexKeys {
 			if i == 0 && si.indexMissingLeadingKey {
 				attr |= datastore.IK_MISSING
 			}
-
 
 			if si.secExprsAttrs != nil && si.secExprsAttrs[i] != 0 {
 				attr |= datastore.IkAttributes(si.secExprsAttrs[i])

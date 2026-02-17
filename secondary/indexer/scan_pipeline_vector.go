@@ -46,6 +46,8 @@ type ScanJob struct {
 	// from further processing. num_rows_scanned + num_rows_filtered will
 	// give the total rows that are processed in the scan pipeline
 	rowsFiltered uint64
+	// cellsFiltered captures cells skipped via cell-filtering in BHIVE scans
+	cellsFiltered uint64
 
 	decodeDur int64
 	decodeCnt int64
@@ -85,8 +87,8 @@ func (j *ScanJob) SetStartTime() {
 
 func (j *ScanJob) PrintStats() {
 	getDebugStr := func() string {
-		s := fmt.Sprintf("%v %v stats rowsScanned: %v, rowsReturned: %v, rowsFiltered: %v",
-			j.logPrefix, j.debugString, j.rowsScanned, j.rowsReturned, j.rowsFiltered)
+		s := fmt.Sprintf("%v %v stats rowsScanned: %v, rowsReturned: %v, rowsFiltered: %v, cellsFiltered: %v",
+			j.logPrefix, j.debugString, j.rowsScanned, j.rowsReturned, j.rowsFiltered, j.cellsFiltered)
 		if logging.IsEnabled(logging.Timing) {
 			s += fmt.Sprintf(" timeTaken: %v", time.Since(j.startTime))
 		}
@@ -435,6 +437,12 @@ func (w *ScanWorker) Scanner() {
 			}
 		} else {
 			err = snap.Lookup(ctx, scan.Low, handler, fincb)
+		}
+
+		if w.r.isBhiveScan {
+			if bctx, ok := ctx.(*bhiveReaderCtx); ok {
+				w.currJob.cellsFiltered += bctx.CellsFiltered()
+			}
 		}
 
 		// Got error from storage layer or iterator callback
@@ -994,17 +1002,42 @@ func extractCellFilterAttrs(r *ScanRequest) []map[string]string {
 		return nil
 	}
 
-	// Determine which fields are tracked by the cell filter.
-	// This mirrors the logic in bhive_slice.go NewBhiveSlice where
-	// cellFilterFields is set from VectorMeta.CellFilterFields or Include.
-	var trackedFields []string
+	// Determine tracked fields and the corresponding positions in includeColumnFilters.
+	//
+	// For INCLUDE columns, CompositeFilters are in INCLUDE definition order.
+	// When cell_filter_fields is specified as a subset/reordered list, map by field
+	// name to preserve correct field->value association.
+	trackedFields := make([]string, 0)
+	trackedPos := make([]int, 0)
+	includeFields := r.IndexInst.Defn.Include
+
 	if len(r.IndexInst.Defn.VectorMeta.CellFilterFields) > 0 {
-		trackedFields = r.IndexInst.Defn.VectorMeta.CellFilterFields
-	} else if len(r.IndexInst.Defn.Include) > 0 {
-		trackedFields = r.IndexInst.Defn.Include
+		if len(includeFields) > 0 {
+			includePos := make(map[string]int, len(includeFields))
+			for i, field := range includeFields {
+				includePos[field] = i
+			}
+			for _, field := range r.IndexInst.Defn.VectorMeta.CellFilterFields {
+				if pos, ok := includePos[field]; ok {
+					trackedFields = append(trackedFields, field)
+					trackedPos = append(trackedPos, pos)
+				}
+			}
+		} else {
+			// Fallback for non-INCLUDE cases; preserve positional behavior.
+			for i, field := range r.IndexInst.Defn.VectorMeta.CellFilterFields {
+				trackedFields = append(trackedFields, field)
+				trackedPos = append(trackedPos, i)
+			}
+		}
+	} else if len(includeFields) > 0 {
+		for i, field := range includeFields {
+			trackedFields = append(trackedFields, field)
+			trackedPos = append(trackedPos, i)
+		}
 	}
 
-	if len(trackedFields) == 0 {
+	if len(trackedFields) == 0 || len(trackedPos) == 0 {
 		return nil
 	}
 
@@ -1021,10 +1054,11 @@ func extractCellFilterAttrs(r *ScanRequest) []map[string]string {
 	for _, scan := range r.includeColumnFilters {
 		attrs := make(map[string]string)
 
-		for i, cf := range scan.CompositeFilters {
-			if i >= len(trackedFields) {
-				break
+		for i, fieldPos := range trackedPos {
+			if fieldPos >= len(scan.CompositeFilters) {
+				continue
 			}
+			cf := scan.CompositeFilters[fieldPos]
 
 			// Check if this is an equality predicate (Low == High with Both inclusion)
 			if cf.Low != nil && cf.High != nil &&
@@ -2185,6 +2219,7 @@ func (s *IndexScanSource2) Routine() error {
 					job.decodeDur, job.distCmpDur, job.decodeCnt, job.rowsScanned)
 				s.p.rowsScanned += job.rowsScanned
 				s.p.rowsFiltered += job.rowsFiltered
+				s.p.cellsFiltered += job.cellsFiltered
 				s.p.bytesRead += job.bytesRead
 				s.p.decodeDur += job.decodeDur
 				s.p.decodeCnt += job.decodeCnt

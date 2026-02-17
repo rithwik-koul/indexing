@@ -238,6 +238,36 @@ func TestExtractCellFilterAttrs_CellFilterFieldsSubset(t *testing.T) {
 	}
 }
 
+func TestExtractCellFilterAttrs_CellFilterFieldsReorderedSubset(t *testing.T) {
+	// include filters are emitted in INCLUDE order: direction, gender, price
+	// but cellFilterFields may be a subset in arbitrary order.
+	r := makeBhiveScanRequest("bloom", []string{"gender", "direction"}, []string{"direction", "gender", "price"})
+	r.includeColumnFilters = []Filter{{
+		CompositeFilters: []CompositeElementFilter{
+			eqFilter([]byte("east")),   // direction
+			eqFilter([]byte("female")), // gender
+			eqFilter([]byte("100")),    // price
+		},
+	}}
+
+	got := extractCellFilterAttrs(r)
+	if got == nil || len(got) != 1 {
+		t.Fatalf("expected 1 attr set, got %v", got)
+	}
+	if len(got[0]) != 2 {
+		t.Fatalf("expected 2 attrs (gender, direction), got %d: %v", len(got[0]), got[0])
+	}
+
+	expectedGender := fmt.Sprintf("%x", []byte("female"))
+	expectedDirection := fmt.Sprintf("%x", []byte("east"))
+	if got[0]["gender"] != expectedGender {
+		t.Fatalf("expected gender=%s, got %s", expectedGender, got[0]["gender"])
+	}
+	if got[0]["direction"] != expectedDirection {
+		t.Fatalf("expected direction=%s, got %s", expectedDirection, got[0]["direction"])
+	}
+}
+
 // ---------- 7. Hashmap filter type ----------
 
 func TestExtractCellFilterAttrs_HashmapFilter(t *testing.T) {
@@ -263,8 +293,8 @@ func TestExtractCellFilterAttrs_MixedEqualityAndRange(t *testing.T) {
 	r := makeBhiveScanRequest("bloom", nil, []string{"region", "price"})
 	r.includeColumnFilters = []Filter{{
 		CompositeFilters: []CompositeElementFilter{
-			eqFilter([]byte("east")),                // region = "east" -> kept
-			rangeFilter([]byte{10}, []byte{20}),      // price BETWEEN -> skipped
+			eqFilter([]byte("east")),            // region = "east" -> kept
+			rangeFilter([]byte{10}, []byte{20}), // price BETWEEN -> skipped
 		},
 	}}
 
@@ -390,9 +420,9 @@ func TestExtractCellFilterAttrs_ExtraFiltersIgnored(t *testing.T) {
 	r := makeBhiveScanRequest("bloom", []string{"region"}, []string{"region", "category", "price"})
 	r.includeColumnFilters = []Filter{{
 		CompositeFilters: []CompositeElementFilter{
-			eqFilter([]byte("east")),       // maps to "region" (tracked)
-			eqFilter([]byte("food")),        // would map to 2nd tracked field but only 1 tracked
-			eqFilter([]byte("100")),         // beyond tracked fields
+			eqFilter([]byte("east")), // maps to "region" (tracked)
+			eqFilter([]byte("food")), // would map to 2nd tracked field but only 1 tracked
+			eqFilter([]byte("100")),  // beyond tracked fields
 		},
 	}}
 
@@ -411,7 +441,7 @@ func TestExtractCellFilterAttrs_ExtraFiltersIgnored(t *testing.T) {
 func TestExtractCellFilterAttrs_EmptyCompositeFilters(t *testing.T) {
 	r := makeBhiveScanRequest("bloom", nil, []string{"region"})
 	r.includeColumnFilters = []Filter{
-		{CompositeFilters: []CompositeElementFilter{}},            // empty -> no attrs
+		{CompositeFilters: []CompositeElementFilter{}},                         // empty -> no attrs
 		{CompositeFilters: []CompositeElementFilter{eqFilter([]byte("east"))}}, // valid
 	}
 

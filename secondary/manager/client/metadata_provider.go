@@ -2256,6 +2256,7 @@ func (o *MetadataProvider) PrepareIndexDefn(
 
 		xattrExprs := make([]string, 0)
 		xattrExprs = append(xattrExprs, secExprs...)
+
 		if len(whereExpr) > 0 {
 			xattrExprs = append(xattrExprs, whereExpr)
 		}
@@ -3236,19 +3237,32 @@ func (o *MetadataProvider) getDeferredParam(plan map[string]interface{}, scope s
 func (o *MetadataProvider) getPersistFullVectorParam(plan map[string]interface{}, isBhive bool,
 	isSparseVector bool) (bool, error) {
 
+	keyword := "persist_full_vector"
+	raw, exists := plan[keyword]
+
 	if !isBhive {
+		if exists {
+			return false, fmt.Errorf("Fail to create index. '%v' parameter is expected only in BHIVE indexes. Observed it for non-BHIVE index", keyword)
+		}
 		return false, nil // Persisting full vector is supported only in BHIVE indexes
 	}
 
 	if isSparseVector {
+		if exists {
+			return false, fmt.Errorf("Fail to create index. '%v' parameter is not supported for sparse vector indexes", keyword)
+		}
 		return false, nil // Persisting full vector is not supported for Sparse Vector
 	}
 
 	persistFullVector := true // Default value is true. User can explicitly disable if required
 
-	persistFullVector2, ok := plan["persist_full_vector"].(bool)
+	if !exists {
+		return persistFullVector, nil
+	}
+
+	persistFullVector2, ok := raw.(bool)
 	if !ok {
-		persistFullVector_str, ok := plan["persist_full_vector"].(string)
+		persistFullVector_str, ok := raw.(string)
 		if ok {
 			var err error
 			persistFullVector2, err = strconv.ParseBool(persistFullVector_str)
@@ -3257,7 +3271,7 @@ func (o *MetadataProvider) getPersistFullVectorParam(plan map[string]interface{}
 			}
 			persistFullVector = persistFullVector2
 
-		} else if _, ok := plan["persist_full_vector"]; ok {
+		} else {
 			return false, errors.New("Fails to create index.  Parameter persist_full_vector must be a boolean value of (true or false).")
 		}
 	} else {

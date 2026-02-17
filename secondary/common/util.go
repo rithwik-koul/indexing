@@ -969,6 +969,27 @@ func IndexStatement(def IndexDefn, numPartitions int, numReplica int, printNodes
 			}
 			withExpr += fmt.Sprintf(" \"persist_full_vector\":%v", def.VectorMeta.PersistFullVector)
 		}
+
+		if def.VectorMeta.CellFilter != "" {
+			if len(withExpr) != 0 {
+				withExpr += ","
+			}
+			withExpr += fmt.Sprintf(" \"cell_filter\":%q", def.VectorMeta.CellFilter)
+		}
+
+		if len(def.VectorMeta.CellFilterFields) > 0 {
+			if len(withExpr) != 0 {
+				withExpr += ","
+			}
+			withExpr += " \"cell_filter_fields\":["
+			for i, field := range def.VectorMeta.CellFilterFields {
+				withExpr += fmt.Sprintf("%q", field)
+				if i < len(def.VectorMeta.CellFilterFields)-1 {
+					withExpr += ","
+				}
+			}
+			withExpr += "]"
+		}
 	}
 
 	if len(withExpr) != 0 {
@@ -2338,7 +2359,6 @@ func GetStorageDirs(cfg Config, se StorageEngine) (string, string) {
 	return baseDir, engineDir
 }
 
-
 func ToString(v interface{}) (string, error) {
 	switch val := v.(type) {
 	case string:
@@ -2404,4 +2424,3 @@ func ToFloat64(v interface{}) (float64, error) {
 		return 0, fmt.Errorf("unsupported type %T for float64", v)
 	}
 }
-
