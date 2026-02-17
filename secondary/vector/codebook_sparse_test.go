@@ -9,7 +9,6 @@
 package vector
 
 import (
-	"math/rand"
 	"testing"
 	"time"
 
@@ -39,39 +38,38 @@ func TestCodebookSparse(t *testing.T) {
 	for _, tc := range codebookSparseTestCases {
 		t.Run(tc.name, func(t *testing.T) {
 
-			sparseCB, err := NewCodebookSparse(tc.dim, tc.nlist)
-			if err != nil || sparseCB == nil {
+			codebook, err := NewCodebookSparse(tc.dim, tc.nlist)
+			if err != nil || codebook == nil {
 				t.Errorf("Unable to create index. Err %v", err)
 			}
 
 			//generate random vectors
-			vecs_s := genRandomSparseVecs(tc.size, tc.num_vecs, seed)
+			vecs := genRandomSparseVecs(tc.size, tc.num_vecs, seed)
 
 			//t.Logf("Sample sparse vector %v", vecs[0])
 			//set verbose log level
-			cb := sparseCB.(*codebookSparse)
+			cb := codebook.(*codebookSparse)
 			cb.index.SetVerbose(1)
 
-			//convert to sparse JL format using SparseCodebook interface
-
-			vecs_jl := make([][]float32, tc.num_vecs)
+			//convert to sparse JL format
+			sparseJLVecs := make([][]float32, tc.num_vecs)
 			for i := 0; i < tc.num_vecs; i++ {
-				vecs_jl[i] = make([]float32, tc.dim)
-				err = sparseCB.Concise2SparseJL(vecs_s[i], vecs_jl[i])
+				sparseJLVecs[i] = make([]float32, tc.dim)
+				err = cb.Concise2SparseJL(vecs[i], sparseJLVecs[i])
 				if err != nil {
 					t.Errorf("Error converting to sparse JL format %v", err)
 				}
 			}
-			//t.Logf("Sample sparse JL vector %v", vecs_jl[0])
+			//t.Logf("Sample sparse JL vector %v", sparseJLVecs[0])
 
-			//train the sparseCB using 10000 vecs
-			tvecs_jl := convertTo1D(vecs_jl[:tc.trainlist])
+			//train the codebook using 10000 vecs
+			train_vecs := convertTo1D(sparseJLVecs[:tc.trainlist])
 			t0 := time.Now()
-			err = sparseCB.Train(tvecs_jl)
+			err = codebook.Train(train_vecs)
 			delta := time.Now().Sub(t0)
 			t.Logf("Train timing %v vectors %v", tc.trainlist, delta)
 
-			if err != nil || !sparseCB.IsTrained() {
+			if err != nil || !codebook.IsTrained() {
 				t.Errorf("Unable to train index. Err %v", err)
 			}
 
@@ -86,9 +84,9 @@ func TestCodebookSparse(t *testing.T) {
 			}
 
 			//find the nearest centroid
-			qvec_jl := convertTo1D(vecs_jl[:1])
+			query_vec := convertTo1D(sparseJLVecs[:1])
 			t0 = time.Now()
-			label, err := sparseCB.FindNearestCentroids(qvec_jl, 100)
+			label, err := codebook.FindNearestCentroids(query_vec, 100)
 			delta = time.Now().Sub(t0)
 			t.Logf("Assign results %v %v", label, err)
 			t.Logf("Assign timing %v", delta)
@@ -98,51 +96,25 @@ func TestCodebookSparse(t *testing.T) {
 				}
 			}
 
-			//choose a query vector
-			qvec_s := convertTo1D(vecs_s[:1])
-			//t.Logf("Random query vector %v", qvec_s)
-
-			//choose a sparse vector
-			rand_vec_s := vecs_s[rand.Intn(tc.num_vecs)]
-			//t.Logf("Random sparse vector %v", rand_vec_s)
-
-			tvec := make([]float32, len(qvec_s))
-			found := sparseCB.Transpose(qvec_s, rand_vec_s, tvec)
-
-			t.Logf("Matching term found = %v, result = %v", found, tvec)
-
-			//compute distance
-			dist := make([]float32, len(qvec_s))
-
-			//create a slice with only values for dist computation
-			qvec_s_d := qvec_s[1+tc.size : 1+2*tc.size]
-
-			err = sparseCB.ComputeDistance(qvec_s_d, tvec, dist)
-			if err != nil {
-				t.Errorf("Error computing distance %v", err)
-			}
-
-			t.Logf("Computed distance %v", dist)
-
 			//check the size
-			pSize := sparseCB.Size()
+			pSize := codebook.Size()
 			if pSize == 0 {
 				t.Errorf("Unexpected codebook memory size %v", pSize)
 			}
 			t.Logf("Codebook Memory Size %v", pSize)
 
-			data, err := sparseCB.Marshal()
+			data, err := codebook.Marshal()
 			if err != nil {
 				t.Errorf("Error marshalling codebook %v", err)
 			}
 
-			err = sparseCB.Close()
+			err = codebook.Close()
 			if err != nil {
 				t.Errorf("Error closing codebook %v", err)
 			}
 
 			//close again
-			err = sparseCB.Close()
+			err = codebook.Close()
 			if err != cbpkg.ErrCodebookClosed {
 				t.Errorf("Expected err while double closing codebook")
 			}
@@ -172,7 +144,7 @@ func TestCodebookSparse(t *testing.T) {
 			}
 
 			//find the nearest centroid
-			label, err = newcb.FindNearestCentroids(qvec_jl, 3)
+			label, err = newcb.FindNearestCentroids(query_vec, 3)
 			t.Logf("Assign results %v %v", label, err)
 			for _, l := range label {
 				if l > int64(tc.nlist) || l == -1 {

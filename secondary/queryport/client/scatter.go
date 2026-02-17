@@ -18,7 +18,6 @@ import (
 	"github.com/couchbase/indexing/secondary/common"
 	"github.com/couchbase/indexing/secondary/logging"
 	report "github.com/couchbase/indexing/secondary/scanreport"
-	"github.com/couchbase/query/datastore"
 	"github.com/couchbase/query/value"
 
 	//"runtime"
@@ -294,8 +293,8 @@ func (b *RequestBroker) SetScanReport(requestId string,
 	}
 
 	b.scanReport = &report.ScanReportState{
-		ReqID:          requestId,
-		DefnID:         defnID,
+		ReqID:         requestId,
+		DefnID:        defnID,
 		HostScanReport: make(map[string]*report.HostScanReport),
 	}
 }
@@ -337,24 +336,18 @@ func (b *RequestBroker) DoRetry() bool {
 	return b.retry
 }
 
-func (b *RequestBroker) SendFinalReport(conn *datastore.IndexConnection) {
-	if b.scanReport == nil {
+func (b *RequestBroker) LogFinalReport() {
+	if !logging.IsEnabled(logging.Debug) || b.scanReport == nil {
 		return
 	}
 
 	sr := b.scanReport
-	includeDetailed := conn.IsDetailedIndexScanReport()
-	newReport := sr.ToMap(includeDetailed)
-	conn.AggregateScanReport(report.AggregateScanReportsFn, newReport)
-
-	if logging.IsEnabled(logging.Debug) {
-		reportJson, err := json.Marshal(newReport)
-		if err != nil {
-			logging.Warnf("SendFinalReport err: %v, RequestId: %v", err, sr.ReqID)
-		} else {
-			logging.Debugf("Final scan report sent: %v", string(reportJson))
-		}
+	reportMap := sr.ToMap()
+	reportJson, err := json.Marshal(reportMap)
+	if err != nil {
+		logging.Errorf("logFinalReport err: %v, RequestId: %v", err, sr.ReqID)
 	}
+	logging.Debugf("Final scan report: %v", string(reportJson))
 }
 
 // Close the broker on error
@@ -1480,7 +1473,7 @@ func (d *bypassResponseReader) GetReadUnits() uint64 {
 	return 0
 }
 
-func (d *bypassResponseReader) GetServerScanReport() *report.HostScanReport {
+func (d *bypassResponseReader) GetServerScanReport() (*report.HostScanReport) {
 	return nil
 }
 
