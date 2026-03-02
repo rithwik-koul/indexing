@@ -166,6 +166,10 @@ type bhiveSlice struct {
 
 	persistFullVector bool
 
+	// Cell-level filter fields (scalar keys from index definition)
+	// These are the INCLUDE columns or non-vector SecExprs used for cell-level pre-filtering
+	cellFilterFields []string
+
 	// error
 	fatalDbErr error // TODO
 }
@@ -292,6 +296,51 @@ func NewBhiveSlice(storage_dir string, log_dir string, path string, sliceId Slic
 
 	if isInitialBuild {
 		atomic.StoreInt32(&slice.isInitialBuild, 1)
+	}
+
+	// Configure cell-level filter for scalar fields only if explicitly requested
+	// via "cell_filter" in the WITH clause. By default, INCLUDE columns use
+	// normal node-level post-filtering. When cell_filter is "bloom" or "hashmap",
+	// Filtered-DiskANN style cell skipping is enabled during vector search.
+	if slice.idxDefn.IsVectorIndex && slice.idxDefn.VectorMeta != nil &&
+		slice.idxDefn.VectorMeta.CellFilter != "" {
+
+		var filterFields []string
+		var cellFilterType bhive.FilterType
+
+		switch slice.idxDefn.VectorMeta.CellFilter {
+		case "bloom":
+			cellFilterType = bhive.FilterTypeBloom
+		case "hashmap":
+			cellFilterType = bhive.FilterTypeHashMap
+		}
+
+		// Use user-defined cell_filter_fields if specified,
+		// otherwise fall back to all INCLUDE columns.
+		if len(slice.idxDefn.VectorMeta.CellFilterFields) > 0 {
+			filterFields = append(filterFields, slice.idxDefn.VectorMeta.CellFilterFields...)
+		} else if len(slice.idxDefn.Include) > 0 {
+			// Backward compatible: use all INCLUDE columns
+			filterFields = append(filterFields, slice.idxDefn.Include...)
+		}
+
+		// Also check leading keys in SecExprs (composite index pattern)
+		if len(filterFields) == 0 && len(slice.idxDefn.SecExprs) > 1 {
+			for i, expr := range slice.idxDefn.SecExprs {
+				if i < len(slice.idxDefn.HasVectorAttr) && slice.idxDefn.HasVectorAttr[i] {
+					continue // Skip the vector field
+				}
+				filterFields = append(filterFields, expr)
+			}
+		}
+
+		if len(filterFields) > 0 {
+			slice.cellFilterFields = filterFields
+			slice.mainstore.SetFilterConfigWithType(filterFields, cellFilterType)
+			logging.Infof("bhiveSlice::NewBhiveSlice Id %v IndexInstId %v PartitionId %v "+
+				"Configured cell-level filter (type=%v) for fields: %v",
+				sliceId, idxInstId, partitionId, cellFilterType, filterFields)
+		}
 	}
 
 	// intiialize and start the writers
@@ -1253,7 +1302,54 @@ func (mdb *bhiveSlice) insertVectorIndex(key []byte, docid []byte, includeColumn
 			v = ((bhive.Vector)(vec)).Bytes()
 		}
 
-		err = mdb.mainWriters[workerId].Insert(docSeqno, cid[:], docid, bhiveMeta, v)
+		// Use InsertWithAttrs if cell filter is configured, otherwise regular Insert
+		if len(mdb.cellFilterFields) > 0 && len(includeColumn) > 0 {
+			// Split the encoded include columns into per-field values for cell filter.
+			// For bhive VECTOR INDEX, includeColumn contains the encoded INCLUDE field values.
+			attrs := make(map[string]string, len(mdb.cellFilterFields))
+			compositeKeys, splitErr := jsonEncoder.ExplodeArray4(includeColumn, nil)
+			if splitErr == nil && len(compositeKeys) > 0 {
+				if len(mdb.idxDefn.Include) > 0 {
+					// INCLUDE values are encoded in INCLUDE definition order; map requested
+					// cell_filter_fields by name to preserve correct field->value association.
+					includePos := make(map[string]int, len(mdb.idxDefn.Include))
+					for i, field := range mdb.idxDefn.Include {
+						includePos[field] = i
+					}
+					for _, field := range mdb.cellFilterFields {
+						if pos, ok := includePos[field]; ok && pos < len(compositeKeys) {
+							attrs[field] = fmt.Sprintf("%x", compositeKeys[pos])
+						}
+					}
+				} else {
+					for i, field := range mdb.cellFilterFields {
+						if i < len(compositeKeys) {
+							attrs[field] = fmt.Sprintf("%x", compositeKeys[i])
+						}
+					}
+				}
+			} else {
+				// Fallback: use raw includeColumn as a single composite key
+				for _, field := range mdb.cellFilterFields {
+					attrs[field] = fmt.Sprintf("%x", includeColumn)
+				}
+			}
+			err = mdb.mainWriters[workerId].InsertWithAttrs(docSeqno, cid[:], docid, bhiveMeta, v, attrs)
+		} else if len(mdb.cellFilterFields) > 0 && len(key) > 0 {
+			// For composite indexes with leading scalar keys
+			attrs := make(map[string]string, len(mdb.cellFilterFields))
+			compositeKeys, splitErr := jsonEncoder.ExplodeArray4(key, nil)
+			if splitErr == nil && len(compositeKeys) > 0 {
+				for i, field := range mdb.cellFilterFields {
+					if i < len(compositeKeys) {
+						attrs[field] = fmt.Sprintf("%x", compositeKeys[i])
+					}
+				}
+			}
+			err = mdb.mainWriters[workerId].InsertWithAttrs(docSeqno, cid[:], docid, bhiveMeta, v, attrs)
+		} else {
+			err = mdb.mainWriters[workerId].Insert(docSeqno, cid[:], docid, bhiveMeta, v)
+		}
 		if err != nil {
 			logging.Errorf("bhiveSlice:insertVectorIndex.  Error during insert main index: msg=%v", err.Error())
 		}
@@ -1795,6 +1891,7 @@ type bhiveReaderCtx struct {
 	ch               chan *bhive.Reader
 	r                *bhive.Reader
 	readUnits        uint64
+	cellsFiltered    uint64
 	user             string
 	skipReadMetering bool
 }
@@ -1802,6 +1899,7 @@ type bhiveReaderCtx struct {
 func (ctx *bhiveReaderCtx) Init(donech chan bool) bool {
 	select {
 	case ctx.r = <-ctx.ch:
+		ctx.cellsFiltered = 0
 		return true
 	case <-donech:
 	}
@@ -1822,6 +1920,10 @@ func (ctx *bhiveReaderCtx) ReadUnits() uint64 {
 
 func (ctx *bhiveReaderCtx) RecordReadUnits(ru uint64) {
 	ctx.readUnits += ru
+}
+
+func (ctx *bhiveReaderCtx) CellsFiltered() uint64 {
+	return ctx.cellsFiltered
 }
 
 func (ctx *bhiveReaderCtx) User() string {
@@ -3076,7 +3178,8 @@ func (s *bhiveSnapshot) StatCountTotal() (uint64, error) {
 }
 
 func (s *bhiveSnapshot) Iterate(ctx IndexReaderContext, centroidId IndexKey, queryKey IndexKey, limit int64,
-	queryTopNScan int, callb EntryCallback, fincb FinishCallback, inlineFilterCb InlineFilterCallback) error {
+	queryTopNScan int, callb EntryCallback, fincb FinishCallback, inlineFilterCb InlineFilterCallback,
+	cellFilterAttrs []map[string]string) error {
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -3091,6 +3194,7 @@ func (s *bhiveSnapshot) Iterate(ctx IndexReaderContext, centroidId IndexKey, que
 
 	var err error
 	t0 := time.Now()
+	ttime := t0
 
 	reader := ctx.(*bhiveReaderCtx)
 	reader.r.Begin()
@@ -3115,13 +3219,19 @@ func (s *bhiveSnapshot) Iterate(ctx IndexReaderContext, centroidId IndexKey, que
 	}
 
 	if inlineFilterCb != nil {
-		iter.SetInlineFilterCallback(inlineFilterCb)
+		iter.SetInlineFilterCallback(inlineFilterCb) //post filtering (per record)
+	}
+
+	// Set cell-level filter attributes for pre-filtering (cell skipping)
+	if len(cellFilterAttrs) > 0 {
+		iter.SetCellFilterWithAttrs(cellFilterAttrs) //cell skipping (cell-filtering)
 	}
 
 	// Capture the time taken to initialize new iterator
 	s.slice.idxStats.Timings.stNewIterator.Put(time.Since(t0))
 
-	// [VECTOR_TODO]: Add more timing stats
+	// Capture end-to-end iterate duration (iterator execute + row iteration + callbacks).
+	defer s.slice.idxStats.Timings.stScanPipelineIterate.Put(time.Since(ttime))
 
 	if queryKey != nil {
 		q := ([]float32)(bhive.BytesToVec(queryKey.Bytes()))
@@ -3134,6 +3244,12 @@ func (s *bhiveSnapshot) Iterate(ctx IndexReaderContext, centroidId IndexKey, que
 		if err != nil {
 			return err
 		}
+	}
+
+	if skipped := iter.GetCellsSkipped(); skipped > 0 {
+		reader.cellsFiltered = uint64(skipped)
+	} else {
+		reader.cellsFiltered = 0
 	}
 
 	for iter.Valid() {
@@ -3151,7 +3267,9 @@ func (s *bhiveSnapshot) Iterate(ctx IndexReaderContext, centroidId IndexKey, que
 			return err
 		}
 
+		t0 = time.Now()
 		iter.Next()
+		s.slice.idxStats.Timings.stIteratorNext.Put(time.Since(t0))
 	}
 
 	return nil
@@ -3162,13 +3280,13 @@ func (s *bhiveSnapshot) Range(ctx IndexReaderContext, low IndexKey, high IndexKe
 	//if low.CompareIndexKey(high) != 0 || incl != Both {
 	//	panic(fmt.Errorf("bhiveSnapshot::Range low: %v and high: %v should be same for Range on bhive snapshot with inclusion: %v being Both", low, high, incl))
 	//}
-	return s.Iterate(ctx, low, high, 0, 0, callb, fincb, nil)
+	return s.Iterate(ctx, low, high, 0, 0, callb, fincb, nil, nil)
 }
 
 func (s *bhiveSnapshot) Range2(ctx IndexReaderContext, low, high IndexKey,
 	inclusion Inclusion, limit int64, queryTopNScan int, callb EntryCallback, fincb FinishCallback,
-	inlineFilterCb InlineFilterCallback) error { // Supported only for BHIVE storage engine
-	return s.Iterate(ctx, low, high, limit, queryTopNScan, callb, fincb, inlineFilterCb)
+	inlineFilterCb InlineFilterCallback, cellFilterAttrs []map[string]string) error { // Supported only for BHIVE storage engine
+	return s.Iterate(ctx, low, high, limit, queryTopNScan, callb, fincb, inlineFilterCb, cellFilterAttrs)
 }
 
 func (s *bhiveSnapshot) CountRange(ctx IndexReaderContext, low, high IndexKey, inclusion Inclusion, stopch StopChannel) (uint64, error) {
@@ -3191,7 +3309,7 @@ func (s *bhiveSnapshot) CountRange(ctx IndexReaderContext, low, high IndexKey, i
 
 func (s *bhiveSnapshot) Lookup(ctx IndexReaderContext, centroidId IndexKey,
 	callb EntryCallback, fincb FinishCallback) error {
-	return s.Iterate(ctx, centroidId, nil, 0, 0, callb, fincb, nil)
+	return s.Iterate(ctx, centroidId, nil, 0, 0, callb, fincb, nil, nil)
 }
 
 func (s *bhiveSnapshot) CountLookup(ctx IndexReaderContext, keys []IndexKey, stopch StopChannel) (uint64, error) {

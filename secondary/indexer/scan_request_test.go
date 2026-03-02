@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -294,6 +295,52 @@ func TestScanRequest_fillVectorScans(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestScanRequest_makeIncludeColumnFilters_EqualsScan(t *testing.T) {
+	r := &ScanRequest{
+		keySzCfg: keySizeConfig{
+			allowLargeKeys: true,
+			maxSecKeyLen:   4608,
+		},
+	}
+
+	region, err := json.Marshal("east")
+	if err != nil {
+		t.Fatalf("marshal region failed: %v", err)
+	}
+	category, err := json.Marshal("premium")
+	if err != nil {
+		t.Fatalf("marshal category failed: %v", err)
+	}
+
+	filters, err := r.makeIncludeColumnFilters([]*protobuf.Scan{
+		{
+			Equals: [][]byte{region, category},
+		},
+	})
+	if err != nil {
+		t.Fatalf("makeIncludeColumnFilters failed: %v", err)
+	}
+
+	if len(filters) != 1 {
+		t.Fatalf("expected 1 include filter, got %d", len(filters))
+	}
+	if len(filters[0].CompositeFilters) != 2 {
+		t.Fatalf("expected 2 composite filters, got %d", len(filters[0].CompositeFilters))
+	}
+
+	for i, cf := range filters[0].CompositeFilters {
+		if cf.Inclusion != Both {
+			t.Fatalf("expected inclusion Both at pos %d, got %v", i, cf.Inclusion)
+		}
+		if cf.Low == nil || cf.High == nil {
+			t.Fatalf("expected non-nil low/high at pos %d", i)
+		}
+		if !bytes.Equal(cf.Low.Bytes(), cf.High.Bytes()) {
+			t.Fatalf("expected equality low==high at pos %d", i)
+		}
 	}
 }
 

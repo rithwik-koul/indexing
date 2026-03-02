@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"sort"
@@ -45,6 +46,8 @@ type ScanJob struct {
 	// from further processing. num_rows_scanned + num_rows_filtered will
 	// give the total rows that are processed in the scan pipeline
 	rowsFiltered uint64
+	// cellsFiltered captures cells skipped via cell-filtering in BHIVE scans
+	cellsFiltered uint64
 
 	decodeDur int64
 	decodeCnt int64
@@ -84,8 +87,8 @@ func (j *ScanJob) SetStartTime() {
 
 func (j *ScanJob) PrintStats() {
 	getDebugStr := func() string {
-		s := fmt.Sprintf("%v %v stats rowsScanned: %v, rowsReturned: %v, rowsFiltered: %v",
-			j.logPrefix, j.debugString, j.rowsScanned, j.rowsReturned, j.rowsFiltered)
+		s := fmt.Sprintf("%v %v stats rowsScanned: %v, rowsReturned: %v, rowsFiltered: %v, cellsFiltered: %v",
+			j.logPrefix, j.debugString, j.rowsScanned, j.rowsReturned, j.rowsFiltered, j.cellsFiltered)
 		if logging.IsEnabled(logging.Timing) {
 			s += fmt.Sprintf(" timeTaken: %v", time.Since(j.startTime))
 		}
@@ -422,15 +425,24 @@ func (w *ScanWorker) Scanner() {
 			lowBytes := bhiveCentroidId(append([]byte(nil), scan.Low.Bytes()...))
 			highBytes := bhiveCentroidId(append([]byte(nil), scan.High.Bytes()...))
 
+			// Extract cell filter attributes for pre-filtering (cell skipping)
+			cellFilterAttrs := extractCellFilterAttrs(w.r)
+
 			if w.r.includeColumnFilters != nil {
-				err = snap.Range2(ctx, lowBytes, highBytes, scan.Incl, w.r.Limit, w.r.topNScan, handler, fincb, w.inlineFilterCb2)
+				err = snap.Range2(ctx, lowBytes, highBytes, scan.Incl, w.r.Limit, w.r.topNScan, handler, fincb, w.inlineFilterCb2, cellFilterAttrs)
 			} else if w.r.inlineFilterExpr != nil {
-				err = snap.Range2(ctx, lowBytes, highBytes, scan.Incl, w.r.Limit, w.r.topNScan, handler, fincb, w.inlineFilterCb)
+				err = snap.Range2(ctx, lowBytes, highBytes, scan.Incl, w.r.Limit, w.r.topNScan, handler, fincb, w.inlineFilterCb, cellFilterAttrs)
 			} else {
-				err = snap.Range2(ctx, lowBytes, highBytes, scan.Incl, w.r.Limit, w.r.topNScan, handler, fincb, nil)
+				err = snap.Range2(ctx, lowBytes, highBytes, scan.Incl, w.r.Limit, w.r.topNScan, handler, fincb, nil, cellFilterAttrs)
 			}
 		} else {
 			err = snap.Lookup(ctx, scan.Low, handler, fincb)
+		}
+
+		if w.r.isBhiveScan {
+			if bctx, ok := ctx.(*bhiveReaderCtx); ok {
+				w.currJob.cellsFiltered += bctx.CellsFiltered()
+			}
 		}
 
 		// Got error from storage layer or iterator callback
@@ -971,6 +983,102 @@ func (w *ScanWorker) inlineFilterCb2(meta []byte, docid []byte) (bool, error) {
 
 	// Row did not qualify any of the scans. Return false
 	return false, nil
+}
+
+// extractCellFilterAttrs extracts equality predicates from the scan request's
+// include column filters and returns them as an array of attribute sets suitable
+// for cell-level pre-filtering (cell skipping via SetCellFilterWithAttrs).
+// Each set represents OR'd conditions. The values are hex-encoded to match the
+// format used during insert in bhive_slice.go.
+// Returns nil if cell filtering is not applicable.
+func extractCellFilterAttrs(r *ScanRequest) []map[string]string {
+	// Only applicable for bhive scans with cell filter configured
+	if !r.isBhiveScan || r.IndexInst.Defn.VectorMeta == nil ||
+		r.IndexInst.Defn.VectorMeta.CellFilter == "" {
+		return nil
+	}
+
+	if len(r.includeColumnFilters) == 0 {
+		return nil
+	}
+
+	// Determine tracked fields and the corresponding positions in includeColumnFilters.
+	//
+	// For INCLUDE columns, CompositeFilters are in INCLUDE definition order.
+	// When cell_filter_fields is specified as a subset/reordered list, map by field
+	// name to preserve correct field->value association.
+	trackedFields := make([]string, 0)
+	trackedPos := make([]int, 0)
+	includeFields := r.IndexInst.Defn.Include
+
+	if len(r.IndexInst.Defn.VectorMeta.CellFilterFields) > 0 {
+		if len(includeFields) > 0 {
+			includePos := make(map[string]int, len(includeFields))
+			for i, field := range includeFields {
+				includePos[field] = i
+			}
+			for _, field := range r.IndexInst.Defn.VectorMeta.CellFilterFields {
+				if pos, ok := includePos[field]; ok {
+					trackedFields = append(trackedFields, field)
+					trackedPos = append(trackedPos, pos)
+				}
+			}
+		} else {
+			// Fallback for non-INCLUDE cases; preserve positional behavior.
+			for i, field := range r.IndexInst.Defn.VectorMeta.CellFilterFields {
+				trackedFields = append(trackedFields, field)
+				trackedPos = append(trackedPos, i)
+			}
+		}
+	} else if len(includeFields) > 0 {
+		for i, field := range includeFields {
+			trackedFields = append(trackedFields, field)
+			trackedPos = append(trackedPos, i)
+		}
+	}
+
+	if len(trackedFields) == 0 || len(trackedPos) == 0 {
+		return nil
+	}
+
+	// Extract equality predicates from ALL scans to support OR logic.
+	// Each scan represents a set of AND conditions, and multiple scans
+	// represent OR conditions at the row level. With proper OR support
+	// in bhive, we can now use cell-level filtering for multiple scans.
+	//
+	// Example: WHERE region=\"east\" OR region=\"west\"
+	//   -> Two scans: [{region:\"east\"}] OR [{region:\"west\"}]
+	//   -> Cell can be skipped if it has neither east nor west
+	var attrSets []map[string]string
+
+	for _, scan := range r.includeColumnFilters {
+		attrs := make(map[string]string)
+
+		for i, fieldPos := range trackedPos {
+			if fieldPos >= len(scan.CompositeFilters) {
+				continue
+			}
+			cf := scan.CompositeFilters[fieldPos]
+
+			// Check if this is an equality predicate (Low == High with Both inclusion)
+			if cf.Low != nil && cf.High != nil &&
+				bytes.Equal(cf.Low.Bytes(), cf.High.Bytes()) &&
+				cf.Inclusion == Both {
+				// Hex-encode the value to match the insert format in bhive_slice.go
+				attrs[trackedFields[i]] = fmt.Sprintf("%x", cf.Low.Bytes())
+			}
+		}
+
+		if len(attrs) > 0 {
+			attrSets = append(attrSets, attrs)
+		}
+	}
+
+	if len(attrSets) == 0 {
+		return nil
+	}
+
+	return attrSets
 }
 
 func (w *ScanWorker) bhiveIteratorCallback(entry, value []byte) error {
@@ -2111,6 +2219,7 @@ func (s *IndexScanSource2) Routine() error {
 					job.decodeDur, job.distCmpDur, job.decodeCnt, job.rowsScanned)
 				s.p.rowsScanned += job.rowsScanned
 				s.p.rowsFiltered += job.rowsFiltered
+				s.p.cellsFiltered += job.cellsFiltered
 				s.p.bytesRead += job.bytesRead
 				s.p.decodeDur += job.decodeDur
 				s.p.decodeCnt += job.decodeCnt

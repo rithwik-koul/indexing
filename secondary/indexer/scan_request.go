@@ -1665,6 +1665,25 @@ func (r *ScanRequest) makeIncludeColumnFilters(protoScans []*protobuf.Scan) (s [
 	var l, h IndexKey
 
 	for _, protoScan := range protoScans {
+		if len(protoScan.Equals) != 0 {
+			compFilters := make([]CompositeElementFilter, 0, len(protoScan.Equals))
+			for _, eq := range protoScan.Equals {
+				key, err := r.newKey(eq, false)
+				if err != nil {
+					return nil, fmt.Errorf("Invalid equal key %s (%s)", string(eq), err)
+				}
+				compFilters = append(compFilters, CompositeElementFilter{
+					Low:       key,
+					High:      key,
+					Inclusion: Both,
+				})
+			}
+			filters = append(filters, Filter{
+				CompositeFilters: compFilters,
+				Inclusion:        Both,
+			})
+			continue
+		}
 
 		// If filters are nil, fall back to evaluation via
 		// inline filter expression

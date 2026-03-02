@@ -43,6 +43,7 @@ type ScanPipeline struct {
 	bytesRead     uint64
 	rowsScanned   uint64
 	rowsFiltered  uint64
+	cellsFiltered uint64
 	rowsReranked  uint64
 	cacheHitRatio int
 	exprEvalDur   time.Duration
@@ -77,6 +78,10 @@ func (p ScanPipeline) RowsScanned() uint64 {
 
 func (p ScanPipeline) RowsFiltered() uint64 {
 	return p.rowsFiltered
+}
+
+func (p ScanPipeline) CellsFiltered() uint64 {
+	return p.cellsFiltered
 }
 
 func (p ScanPipeline) RowsReranked() uint64 {

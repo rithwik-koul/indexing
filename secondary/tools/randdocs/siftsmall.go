@@ -196,5 +196,14 @@ func getSiftData(cfg Config, sd *SiftData, cnt *int64) (string, map[string]inter
 	value["phone"] = (10000000000 * (overflow % 10)) + randgen.Intn(100000000)
 	value["docnum"] = overflow*10000 + vecnum
 
+	// Cell-filter helper fields:
+	// - cf_tag is intentionally highly selective ("needle_42" on ~5 docs per 10K)
+	// - cf_group provides many equality buckets for alternative selective predicates
+	value["cf_tag"] = "bulk"
+	if vecnum%2048 == 0 {
+		value["cf_tag"] = "needle_42"
+	}
+	value["cf_group"] = fmt.Sprintf("g_%03d", vecnum%512)
+
 	return docid, value, nil
 }

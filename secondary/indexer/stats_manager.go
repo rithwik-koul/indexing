@@ -224,6 +224,7 @@ type IndexStats struct {
 	scanCacheHitAggr          stats.Int64Val
 	numRowsScanned            stats.Int64Val
 	numRowsFiltered           stats.Int64Val
+	numCellsFiltered          stats.Int64Val
 	numRowsReranked           stats.Int64Val
 	numStrictConsReqs         stats.Int64Val
 	diskSize                  stats.Int64Val
@@ -509,6 +510,7 @@ func (s *IndexStats) Init() {
 	s.scanCacheHitAggr.Init()
 	s.numRowsScanned.Init()
 	s.numRowsFiltered.Init()
+	s.numCellsFiltered.Init()
 	s.numRowsReranked.Init()
 	s.numStrictConsReqs.Init()
 	s.diskSize.Init()
@@ -934,6 +936,7 @@ type IndexerStats struct {
 	TotalRowsReturned      stats.Int64Val
 	TotalRowsScanned       stats.Int64Val
 	TotalRowsFiltered      stats.Int64Val
+	TotalCellsFiltered     stats.Int64Val
 	lastScanGatherTime     stats.Int64Val
 	netAvgScanRate         stats.Int64Val
 	totalPendingScans      stats.Int64Val
@@ -1033,6 +1036,7 @@ func (s *IndexerStats) Init() {
 	s.TotalRowsReturned.Init()
 	s.TotalRowsScanned.Init()
 	s.TotalRowsFiltered.Init()
+	s.TotalCellsFiltered.Init()
 
 	s.RebalanceTransferProgress = &MapHolder{}
 	s.RebalanceTransferProgress.Init()
@@ -1113,6 +1117,7 @@ func (s *IndexerStats) SetSummaryFilters() {
 	s.TotalRowsReturned.AddFilter(stats.SummaryFilter)
 	s.TotalRowsScanned.AddFilter(stats.SummaryFilter)
 	s.TotalRowsFiltered.AddFilter(stats.SummaryFilter)
+	s.TotalCellsFiltered.AddFilter(stats.SummaryFilter)
 }
 
 // Reset recreates empty IndexStats and KeyspaceStats for each one that existed
@@ -1425,6 +1430,7 @@ func (is *IndexerStats) PopulateIndexerStats(statMap *StatsMap) {
 	statMap.AddStatValueFiltered("total_rows_returned", &is.TotalRowsReturned)
 	statMap.AddStatValueFiltered("total_rows_scanned", &is.TotalRowsScanned)
 	statMap.AddStatValueFiltered("total_rows_filtered", &is.TotalRowsFiltered)
+	statMap.AddStatValueFiltered("total_cells_filtered", &is.TotalCellsFiltered)
 
 	if statMap.spec.consumerFilter == stats.IndexStatusFilter {
 		statMap.AddStat("rebalance_transfer_progress", is.RebalanceTransferProgress.Get())
@@ -2118,6 +2124,12 @@ func (s *IndexStats) addIndexStatsToMap(statMap *StatsMap, spec *statsSpec) {
 		},
 		&s.numRowsFiltered, s.partnInt64Stats)
 
+	statMap.AddAggrStatFiltered("num_cells_filtered",
+		func(ss *IndexStats) int64 {
+			return ss.numCellsFiltered.Value()
+		},
+		&s.numCellsFiltered, s.partnInt64Stats)
+
 	statMap.AddAggrStatFiltered("num_rows_reranked",
 		func(ss *IndexStats) int64 {
 			return ss.numRowsReranked.Value()
@@ -2698,6 +2710,11 @@ func (s *IndexStats) populateMetrics(st []byte) []byte {
 	numRowsFiltered := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.numRowsFiltered.Value() })
 	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "num_rows_filtered"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "num_rows_filtered", s.bucket, collectionLabels, s.dispName, numRowsFiltered)
+	st = append(st, []byte(str)...)
+
+	numCellsFiltered := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.numCellsFiltered.Value() })
+	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "num_cells_filtered"))...)
+	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "num_cells_filtered", s.bucket, collectionLabels, s.dispName, numCellsFiltered)
 	st = append(st, []byte(str)...)
 
 	numRowsReranked := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.numRowsReranked.Value() })
@@ -3738,6 +3755,9 @@ func (s *statsManager) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 	out = append(out, []byte(fmt.Sprintf("# TYPE %vtotal_rows_filtered counter\n", METRICS_PREFIX))...)
 	out = append(out, []byte(fmt.Sprintf("%vtotal_rows_filtered %v\n", METRICS_PREFIX, is.TotalRowsFiltered.Value()))...)
+
+	out = append(out, []byte(fmt.Sprintf("# TYPE %vtotal_cells_filtered counter\n", METRICS_PREFIX))...)
+	out = append(out, []byte(fmt.Sprintf("%vtotal_cells_filtered %v\n", METRICS_PREFIX, is.TotalCellsFiltered.Value()))...)
 
 	is.memoryRss.Set(getRSS())
 	out = append(out, []byte(fmt.Sprintf("# TYPE %vmemory_rss gauge\n", METRICS_PREFIX))...)

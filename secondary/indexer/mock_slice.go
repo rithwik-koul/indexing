@@ -356,7 +356,7 @@ func (ms *mockSnapshot) Range(ctx IndexReaderContext, start IndexKey, end IndexK
 
 func (s *mockSnapshot) Range2(ctx IndexReaderContext, low, high IndexKey,
 	inclusion Inclusion, limit int64, queryTopNScan int, callb EntryCallback, fincb FinishCallback,
-	inlineFilterCb InlineFilterCallback) error { // Supported only for BHIVE storage engine
+	inlineFilterCb InlineFilterCallback, cellFilterAttrs []map[string]string) error { // Supported only for BHIVE storage engine
 	return nil
 }
 

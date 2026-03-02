@@ -63,6 +63,8 @@ func vectorSetup(t *testing.T, bucket, scope, coll string, numDocs int) {
 	e := secondaryindex.DropAllSecondaryIndexes(indexManagementAddress)
 	FailTestIfError(e, "Error in DropAllSecondaryIndexes", t)
 
+	// Ensure bucket flush is enabled before test data reset.
+	kv.EnableBucketFlush("default", "", clusterconfig.Username, clusterconfig.Password, kvaddress)
 	kv.FlushBucket("default", "", clusterconfig.Username, clusterconfig.Password, kvaddress)
 
 	e = loadVectorData(t, bucket, scope, coll, numDocs)
